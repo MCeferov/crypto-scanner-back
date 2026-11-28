@@ -6,6 +6,7 @@ import marketsRouter from "./markets";
 import i18nRouter from "./i18n";
 import commentaryRouter from "./commentary";
 import chatRouter from "./chat";
+import indicatorsRouter from "./indicators";
 
 const router: IRouter = Router();
 
@@ -16,5 +17,6 @@ router.use("/markets", marketsRouter);
 router.use("/i18n", i18nRouter);
 router.use("/commentary", commentaryRouter);
 router.use("/chat", chatRouter);
+router.use("/indicators", indicatorsRouter);
 
 export default router;

@@ -317,6 +317,19 @@ export async function fetchSingleAssetKlines(
   return fetchAssetKline(asset, interval, { bypassCache: asset.type === "crypto", limit });
 }
 
+/**
+ * Tək asset, keşdən (heatmap ilə eyni TTL keşi, tam KLINE_LIMIT seriya).
+ * İndikator xidmətləri böyük timeframe-ləri buradan alır ki, hər sorğu
+ * upstream-ə getməsin.
+ */
+export async function fetchCachedAssetKlines(
+  type: KlineAssetType,
+  symbol: string,
+  interval: string,
+): Promise<Kline[]> {
+  return fetchAssetKline(normalizeKlineAsset(type, symbol), interval);
+}
+
 export async function batchFetchKlines(
   symbols: string[],
   intervals: string[],
