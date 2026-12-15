@@ -1,3 +1,4 @@
+import { isProductionLike } from "../lib/runtimeEnv";
 import nodemailer from "nodemailer";
 import type SMTPTransport from "nodemailer/lib/smtp-transport";
 import { AppError } from "../lib/errors";
@@ -170,7 +171,8 @@ export function createMailerFromEnv(env: NodeJS.ProcessEnv = process.env): Maile
       auth: user ? { user, pass: env.SMTP_PASS } : undefined,
     });
   }
-  return env.NODE_ENV === "production" ? new UnconfiguredMailer() : new ConsoleMailer();
+  // Kodu loga yazan ConsoleMailer yalnız açıq-aydın lokal/dev mühitdə
+  return isProductionLike(env) ? new UnconfiguredMailer() : new ConsoleMailer();
 }
 
 let shared: Mailer | undefined;

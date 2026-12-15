@@ -47,35 +47,57 @@ export interface LockState {
   retryAfterSec: number;
 }
 
-export function checkAccountLock(accountId: string): LockState {
-  const entry = attempts.get(accountId);
-  if (!entry) return { locked: false, retryAfterSec: 0 };
-  const now = Date.now();
-  if (now >= entry.lockedUntil) return { locked: false, retryAfterSec: 0 };
-  return { locked: true, retryAfterSec: Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000)) };
+/**
+ * İki səviyyə: (hesab + IP) üçün sərt limit, yalnız hesab üçün isə xeyli
+ * yüksək limit. Əvvəl kilid yalnız email-ə bağlı idi — istənilən kəs qurbanın
+ * email-i ilə 6 səhv parol göndərib onu 15 dəqiqəlik bağlaya və bunu sonsuz
+ * təkrarlaya bilirdi. İndi hücumçu öz IP-sini bağlayır; paylanmış (çox IP-li)
+ * hücuma qarşı isə hesab üzrə yüksək hədd qalır.
+ */
+const ACCOUNT_FREE_ATTEMPTS = envInt("AUTH_ACCOUNT_FREE_ATTEMPTS", 30);
+
+function pairKey(accountId: string, ip: string | undefined): string {
+  return `${accountId}|ip:${ip ?? "unknown"}`;
 }
 
-export function recordAuthFailure(accountId: string): void {
+function lockOf(key: string, now: number): number {
+  const entry = attempts.get(key);
+  return entry && now < entry.lockedUntil ? entry.lockedUntil : 0;
+}
+
+export function checkAccountLock(accountId: string, ip?: string): LockState {
   const now = Date.now();
-  const entry = attempts.get(accountId) ?? { failures: 0, lockedUntil: 0, seenAt: now };
+  const until = Math.max(lockOf(pairKey(accountId, ip), now), lockOf(accountId, now));
+  if (!until) return { locked: false, retryAfterSec: 0 };
+  return { locked: true, retryAfterSec: Math.max(1, Math.ceil((until - now) / 1000)) };
+}
+
+function bump(key: string, freeAttempts: number, now: number): void {
+  const entry = attempts.get(key) ?? { failures: 0, lockedUntil: 0, seenAt: now };
   entry.failures += 1;
   entry.seenAt = now;
 
-  if (entry.failures > FREE_ATTEMPTS) {
-    const overage = entry.failures - FREE_ATTEMPTS - 1;
+  if (entry.failures > freeAttempts) {
+    const overage = entry.failures - freeAttempts - 1;
     const lockMs = Math.min(MAX_LOCK_MS, BASE_LOCK_MS * 2 ** overage);
     entry.lockedUntil = now + lockMs;
     logger.warn(
-      { event: "auth_account_locked", failures: entry.failures, lockSeconds: Math.round(lockMs / 1000) },
-      "Account temporarily locked after repeated failed logins",
+      { event: "auth_account_locked", scope: key.includes("|ip:") ? "account+ip" : "account", failures: entry.failures, lockSeconds: Math.round(lockMs / 1000) },
+      "Login temporarily locked after repeated failures",
     );
   }
+  attempts.set(key, entry);
+}
 
-  attempts.set(accountId, entry);
+export function recordAuthFailure(accountId: string, ip?: string): void {
+  const now = Date.now();
+  bump(pairKey(accountId, ip), FREE_ATTEMPTS, now);
+  bump(accountId, ACCOUNT_FREE_ATTEMPTS, now);
   evict(now);
 }
 
-export function recordAuthSuccess(accountId: string): void {
+export function recordAuthSuccess(accountId: string, ip?: string): void {
+  attempts.delete(pairKey(accountId, ip));
   attempts.delete(accountId);
 }
 

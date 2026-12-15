@@ -15,7 +15,9 @@ const router: IRouter = Router();
 const commentaryLimiter = rateLimit({
   windowMs: envInt("COMMENTARY_RATE_WINDOW_SECONDS", 60) * 1000,
   max: envInt("COMMENTARY_RATE_MAX", 30),
-  globalMax: envInt("COMMENTARY_RATE_GLOBAL_MAX", 300),
+  // Keş açarı artıq yalnız simvoldur, amma yeni simvollarla gəzmək hələ də
+  // ödənişli mənbələrə gedir — qlobal tavan aşağı saxlanılır.
+  globalMax: envInt("COMMENTARY_RATE_GLOBAL_MAX", 150),
   keyPrefix: "commentary",
 });
 

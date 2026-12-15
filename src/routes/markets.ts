@@ -4,10 +4,12 @@ import type { AssetClass } from "../market-data";
 import { getMarketDataService } from "../market/bootstrap.js";
 import { envInt, rateLimit } from "../middleware/rateLimit.js";
 import { logger } from "../lib/logger.js";
+import { compressJson, openSse } from "../middleware/compress.js";
 import {
   batchFetchKlinesForAssets,
   fetchSingleAssetKlines,
   getKlineCacheStats,
+  type Kline,
   type KlineAsset,
   type KlineAssetType,
 } from "../services/klineBatchService.js";
@@ -120,6 +122,8 @@ const batchBodySchema = z.object({
   symbols: z.array(z.string().min(1).max(20)).max(60).optional(),
   intervals: z.array(z.string().max(8)).max(16).optional(),
   refresh: z.boolean().optional(),
+  /** Yalnız son N şamı qaytar — periodik yeniləmə üçün (müştəri öz keşinə birləşdirir) */
+  tail: z.number().int().min(1).max(1000).optional(),
 });
 
 function parseAssetsBody(body: unknown): KlineAsset[] {
@@ -128,6 +132,25 @@ function parseAssetsBody(body: unknown): KlineAsset[] {
   return parsed.data.assets
     .filter(a => SYMBOL_RE.test(a.symbol.toUpperCase()))
     .map(a => ({ id: a.id, symbol: a.symbol.toUpperCase(), type: a.type }));
+}
+
+/** Cavabı son `tail` şama qədər kəs — payload-ı yüzlərlə dəfə kiçildir */
+function applyTail(
+  data: Record<string, Record<string, Kline[]>>,
+  tail: number | undefined,
+): Record<string, Record<string, Kline[]>> {
+  if (!tail) return data;
+  const out: Record<string, Record<string, Kline[]>> = {};
+  for (const [id, byTf] of Object.entries(data)) {
+    out[id] = {};
+    for (const [tf, list] of Object.entries(byTf)) out[id][tf] = list.length > tail ? list.slice(-tail) : list;
+  }
+  return out;
+}
+
+function parseTail(raw: unknown): number | undefined {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= 1000 ? n : undefined;
 }
 
 /**
@@ -141,7 +164,7 @@ function upstreamFailure(res: Response, err: unknown, event: string): void {
 }
 
 /** GET /api/markets/klines/chart — tək asset chart datası */
-router.get("/klines/chart", klineLimiter, async (req: Request, res: Response) => {
+router.get("/klines/chart", klineLimiter, compressJson, async (req: Request, res: Response) => {
   try {
     const type = String(req.query.type ?? "crypto").toLowerCase() as KlineAssetType;
     let symbol = String(req.query.symbol ?? "").toUpperCase();
@@ -164,7 +187,7 @@ router.get("/klines/chart", klineLimiter, async (req: Request, res: Response) =>
 });
 
 /** POST /api/markets/klines/batch — bir sorğuda bütün klines (server paralel) */
-router.post("/klines/batch", klineLimiter, async (req: Request, res: Response) => {
+router.post("/klines/batch", klineLimiter, compressJson, async (req: Request, res: Response) => {
   try {
     const parsed = batchBodySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -178,7 +201,7 @@ router.post("/klines/batch", klineLimiter, async (req: Request, res: Response) =
     if (assets.length > 0) {
       const refresh = parsed.data.refresh === true;
       const data = await batchFetchKlinesForAssets(assets, intervals, undefined, { bypassCache: refresh });
-      res.json({ data, count: Object.keys(data).length });
+      res.json({ data: applyTail(data, parsed.data.tail), count: Object.keys(data).length });
       return;
     }
 
@@ -195,7 +218,7 @@ router.post("/klines/batch", klineLimiter, async (req: Request, res: Response) =
       return { id: `crypto:${base}`, symbol: s, type: "crypto" as const };
     });
     const data = await batchFetchKlinesForAssets(legacyAssets, intervals);
-    res.json({ data, count: Object.keys(data).length });
+    res.json({ data: applyTail(data, parsed.data.tail), count: Object.keys(data).length });
   } catch (err) {
     upstreamFailure(res, err, "klines_batch_failed");
   }
@@ -251,35 +274,31 @@ router.get("/klines/stream", klineLimiter, async (req: Request, res: Response) =
   };
 
   const refresh = req.query.refresh === "1" || req.query.refresh === "true";
+  const tail = parseTail(req.query.tail);
 
-  res.setHeader("Content-Type", "text/event-stream");
-  res.setHeader("Cache-Control", "no-cache");
-  res.setHeader("Connection", "keep-alive");
-  res.write(": connected\n\n");
+  const sse = openSse(req, res);
+  sse.comment("connected");
 
-  // Stop writing the moment the client disconnects — otherwise every SSE
-  // event after a dropped tab is a write to a destroyed socket.
-  let clientGone = false;
-  req.on("close", () => { clientGone = true; });
-  const send = (payload: unknown) => {
-    if (clientGone || res.writableEnded) return;
-    res.write(`data: ${JSON.stringify(payload)}\n\n`);
-  };
+  // Müştəri getdisə (tab bağlandı, səhifə dəyişdi) qalan upstream işini dayandır —
+  // əvvəllər bağlanmış axın üçün də bütün seriyalar yüklənməyə davam edirdi.
+  const abort = new AbortController();
+  res.on("close", () => abort.abort());
 
   try {
     await batchFetchKlinesForAssets(assets.slice(0, 80), tfs, (id, klines, done, total) => {
-      send({ id, klines, done, total });
-    }, { bypassCache: refresh });
-    send({ complete: true });
+      const payload = tail ? applyTail({ [id]: klines }, tail)[id] : klines;
+      sse.send({ id, klines: payload, done, total });
+    }, { bypassCache: refresh, signal: abort.signal });
+    sse.send({ complete: true });
   } catch (err) {
     logger.error({ err, event: "klines_stream_failed" }, "SSE stream failed");
-    send({ error: "Market data temporarily unavailable" });
+    sse.send({ error: "Market data temporarily unavailable" });
   } finally {
     // Must run on the error path too, or a failing upstream permanently burns
     // one of the caller's stream slots.
     releaseStream();
   }
-  if (!res.writableEnded) res.end();
+  sse.end();
 });
 
 router.get("/klines/stats", quoteLimiter, (_req: Request, res: Response) => {

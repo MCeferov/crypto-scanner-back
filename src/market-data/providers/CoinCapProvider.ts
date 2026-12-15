@@ -22,12 +22,21 @@ export class CoinCapProvider extends BaseProvider {
   readonly name = 'CoinCap';
   readonly priority = 3;
   readonly supportedClasses = ['crypto'] as const;
-  private readonly baseUrl = 'https://api.coincap.io/v2';
+  /**
+   * CoinCap v2 (api.coincap.io) bağlanıb — domen cavab vermir, provayder hər
+   * dəfə timeout olub blacklist-ə düşürdü. v3 API açar tələb edir: açar
+   * (COINCAP_API_KEY) verilməyibsə provayder sadəcə söndürülür.
+   */
+  private readonly baseUrl = process.env.COINCAP_API_BASE ?? 'https://rest.coincap.io/v3';
+  private readonly apiKey = process.env.COINCAP_API_KEY ?? '';
 
   override async getCryptoMarkets(symbols = DEFAULT_CRYPTO_SYMBOLS): Promise<NormalizedAsset[]> {
+    if (!this.apiKey) return [];
     try {
       const want = new Set(symbols.map(s => s.toUpperCase()));
-      const data = await fetchJson<CoinCapResponse>(`${this.baseUrl}/assets?limit=200`);
+      const data = await fetchJson<CoinCapResponse>(`${this.baseUrl}/assets?limit=200`, {
+        headers: { Authorization: `Bearer ${this.apiKey}` },
+      });
       return data.data
         .filter(a => want.has(a.symbol.toUpperCase()))
         .map(a => ({

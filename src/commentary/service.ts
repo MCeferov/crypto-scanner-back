@@ -1,3 +1,4 @@
+import { ASSET_NAMES, COMMODITY_SPECS } from "../market-data/types.js";
 import { logger } from "../lib/logger.js";
 import { TtlCache } from "./cache.js";
 import { CryptoPanicProvider } from "./providers/cryptoPanic.js";
@@ -40,12 +41,20 @@ const PROVIDER_BUDGET_MS = envInt("COMMENTARY_PROVIDER_TIMEOUT_MS", 9_000);
 
 const responseCache = new TtlCache<CommentaryItem[]>(TTL_SECONDS * 1000, 500);
 
+/**
+ * Açar yalnız simvol + tipdir. Əvvəl sərbəst ?name= də açara daxil idi:
+ * `name=aa1`, `aa2`, ... hər dəfə keşi keçib ödənişli/kvotalı mənbələrə
+ * (YouTube axtarışı 100 vahid, X sorğu başına pullu) gedirdi.
+ */
 function cacheKey(query: CommentaryQuery): string {
-  return [
-    query.symbol.toUpperCase(),
-    (query.name ?? "").trim().toLowerCase(),
-    (query.type ?? "").trim().toLowerCase(),
-  ].join("|");
+  return [query.symbol.toUpperCase(), (query.type ?? "").trim().toLowerCase()].join("|");
+}
+
+/** Server adı bilirsə müştərinin adı nəzərə alınmır (sorğuya da düşmür) */
+function normalizeQuery(query: CommentaryQuery): CommentaryQuery {
+  const symbol = query.symbol.toUpperCase();
+  const known = ASSET_NAMES[symbol] ?? COMMODITY_SPECS[symbol]?.name;
+  return known ? { ...query, name: undefined } : query;
 }
 
 /**
@@ -94,7 +103,8 @@ async function runProvider(
   }
 }
 
-export async function getCommentary(query: CommentaryQuery): Promise<CommentaryItem[]> {
+export async function getCommentary(rawQuery: CommentaryQuery): Promise<CommentaryItem[]> {
+  const query = normalizeQuery(rawQuery);
   return responseCache.load(cacheKey(query), async () => {
     const started = Date.now();
 

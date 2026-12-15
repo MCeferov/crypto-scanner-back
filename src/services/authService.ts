@@ -9,7 +9,7 @@ import { sanitizeEmail, sanitizeUsername } from "../lib/sanitize";
 import { DEFAULT_LOCALE } from "../i18n/index";
 import type { Locale } from "../i18n/types";
 import { getMailer, type Mailer } from "../mail/mailer";
-import { renderVerificationEmail } from "../mail/templates";
+import { renderVerificationEmail, renderAccountExistsEmail } from "../mail/templates";
 import type {
   LoginInput,
   ResendVerificationInput,
@@ -138,13 +138,38 @@ export function createAuthService(opts: AuthServiceOptions) {
     }
   }
 
+  /** Pending hesabın hələ etibarlı (vaxtı keçməmiş) kodu varmı */
+  async function hasLiveCode(userId: string): Promise<boolean> {
+    const rec = await db.emailVerification.findUnique({ where: { userId } });
+    return !!rec && rec.expiresAt.getTime() > now().getTime();
+  }
+
+  /** Qeydiyyatlı/gözləyən ünvan üçün eyni görünən cavab (enumeration olmasın) */
+  function genericSignupResult(email: string, username: string): { user: PublicUser; verification: VerificationNotice } {
+    const t = now();
+    return {
+      user: { id: "", username, email, emailVerified: false, createdAt: t, updatedAt: t },
+      verification: notice(email),
+    };
+  }
+
   /**
    * Sign Up: creates an UNVERIFIED account and emails a code. No token is
    * issued — the address is not proven to belong to the caller yet.
    *
-   * An unverified account holds nothing, so it must not be able to squat an
-   * address or a username: signing up again with the same email simply
-   * overwrites the pending credentials, and a pending username can be taken.
+   * Security rules (an emailed code proves control of the address, but NOT
+   * which signup attempt it belongs to):
+   *  - A pending account whose code is still live cannot have its credentials
+   *    replaced by someone who does not know its password. Previously a second
+   *    signup overwrote the password, and when the real owner then entered the
+   *    code, the attacker's password became a verified account on their email.
+   *    Such a request gets the same generic answer and changes nothing.
+   *  - Once the code has expired the attempt counts as abandoned and the
+   *    address/username can be claimed again (no permanent squatting).
+   *  - An already registered email gets the same generic answer, and its owner
+   *    gets a "you already have an account" email instead of a code — signup
+   *    no longer reveals which emails are registered.
+   *  - The cooldown is checked before anything is written.
    */
   async function signup(input: SignupInput): Promise<{ user: PublicUser; verification: VerificationNotice }> {
     const email = sanitizeEmail(input.email);
@@ -153,15 +178,43 @@ export function createAuthService(opts: AuthServiceOptions) {
 
     const byEmail = await db.user.findUnique({ where: { email } });
     if (byEmail?.emailVerifiedAt) {
-      throw new AppError(409, "Email is already registered", "EMAIL_EXISTS");
+      // Burn the same hashing cost as a real signup so timing matches.
+      await hashPassword(input.password);
+      if ((await cooldownLeft(byEmail.id)) === 0) {
+        try {
+          await opts.mailer().send({ to: email, ...renderAccountExistsEmail(locale) });
+          // Cooldown işarəsi: eyni ünvana məktub bombardmanı olmasın
+          await db.emailVerification.upsert({
+            where: { userId: byEmail.id },
+            create: { userId: byEmail.id, codeHash: "0".repeat(64), expiresAt: now(), attempts: 0, lastSentAt: now() },
+            update: { lastSentAt: now() },
+          });
+        } catch (err) {
+          logger.warn({ err, event: "account_exists_mail_failed" }, "Could not send account-exists email");
+        }
+      }
+      return genericSignupResult(email, username);
+    }
+
+    if (byEmail && (await hasLiveCode(byEmail.id))) {
+      const same = await verifyPassword(input.password, byEmail.passwordHash);
+      if (!same) return genericSignupResult(email, username);
     }
 
     const byUsername = await db.user.findUnique({ where: { username } });
     if (byUsername && byUsername.id !== byEmail?.id) {
-      if (byUsername.emailVerifiedAt) {
+      if (byUsername.emailVerifiedAt || (await hasLiveCode(byUsername.id))) {
         throw new AppError(409, "Username is already taken", "USERNAME_EXISTS");
       }
+      // Tərk edilmiş (kodu vaxtı keçmiş) pending hesab — ad azad edilir
       await db.user.delete({ where: { id: byUsername.id } });
+    }
+
+    if (byEmail) {
+      const wait = await cooldownLeft(byEmail.id);
+      if (wait > 0) {
+        throw new AppError(429, `Please wait ${wait}s before requesting another code`, "VERIFICATION_COOLDOWN", wait);
+      }
     }
 
     const passwordHash = await hashPassword(input.password);
@@ -222,7 +275,7 @@ export function createAuthService(opts: AuthServiceOptions) {
     });
     await db.emailVerification.deleteMany({ where: { userId: user.id } });
 
-    const token = signToken({ userId: verified.id, email: verified.email, username: verified.username });
+    const token = signToken({ userId: verified.id, email: verified.email, username: verified.username, tv: verified.tokenVersion ?? 0 });
     return { user: toPublicUser(verified), token };
   }
 
@@ -270,7 +323,7 @@ export function createAuthService(opts: AuthServiceOptions) {
       throw new AppError(403, "Email is not verified. Enter the code we emailed you.", "EMAIL_NOT_VERIFIED");
     }
 
-    const token = signToken({ userId: user.id, email: user.email, username: user.username });
+    const token = signToken({ userId: user.id, email: user.email, username: user.username, tv: user.tokenVersion ?? 0 });
     return { user: toPublicUser(user), token };
   }
 

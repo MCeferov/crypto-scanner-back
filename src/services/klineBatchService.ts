@@ -1,4 +1,5 @@
 import { logger } from "../lib/logger.js";
+import { BinanceUnavailableError, binanceJson, getBinanceGateStats, klineWeight } from "../lib/binanceGate.js";
 import { fetchYahooKlines, type KlineAssetType } from "./yahooKlineService.js";
 
 export type { KlineAssetType };
@@ -6,9 +7,10 @@ export type { KlineAssetType };
 const BINANCE_BASE = process.env.BINANCE_API_BASE ?? "https://api.binance.com/api/v3";
 /** Cədvəl/indikator — MACD EMA sabitliyi üçün kifayət qədər tarixçə (detail ilə uyğun) */
 export const KLINE_LIMIT = 1000;
-const CACHE_TTL_MS = 90_000;
-/** Bütün (symbol×interval) sorğuları üçün vahid pool — 16×3=48 əvəzinə 24 */
-const MAX_CONCURRENT = 24;
+/** Chart üçün ən uzun saxlanılan seriya — daha uzun istək kəsilir */
+const MAX_STORED_BARS = 5000;
+/** Bütün (symbol×interval) tapşırıqları üçün pool — real upstream axını binanceGate-də məhdudlaşır */
+const MAX_CONCURRENT = 16;
 /**
  * Yahoo tasks get their own, much smaller pool. They queue behind a shared
  * upstream gate, and in a single pool enough blocked Yahoo tasks would occupy
@@ -16,12 +18,29 @@ const MAX_CONCURRENT = 24;
  */
 const YAHOO_TASK_CONCURRENT = 8;
 
+const INTERVAL_MS: Record<string, number> = {
+  "1m": 60_000, "3m": 3 * 60_000, "5m": 5 * 60_000, "15m": 15 * 60_000, "30m": 30 * 60_000,
+  "1h": 3_600_000, "2h": 2 * 3_600_000, "4h": 4 * 3_600_000, "6h": 6 * 3_600_000,
+  "12h": 12 * 3_600_000, "1d": 86_400_000, "3d": 3 * 86_400_000, "1w": 7 * 86_400_000,
+};
+
+/**
+ * Kripto seriyaları artımlı yenilənir: keşdə olan seriya köhnələndə Binance-dən
+ * yalnız son bir neçə şam (weight 1) çəkilir və birləşdirilir. Əvvəllər hər
+ * 90 saniyədən bir tam 1000 şam (weight 5, ~150 KB) yenidən yüklənirdi.
+ * Ona görə TTL-i qısa saxlamaq indi ucuzdur.
+ */
+const CRYPTO_TTL_MS: Record<string, number> = {
+  "1m": 20_000, "3m": 30_000, "5m": 30_000, "15m": 45_000, "30m": 45_000,
+};
+const CRYPTO_TTL_DEFAULT_MS = 60_000;
+/** Chart açılışı/TF dəyişməsi — canlı şamlar WebSocket-dən gəlir, bir neçə saniyə kifayətdir */
+const CHART_MAX_AGE_MS = 5_000;
+
 /**
  * Yahoo rate-limits far harder than Binance and its candles only move once per
  * bar, so each timeframe keeps its series roughly as long as the bar it
  * describes: a 1m series is stale in a minute, a daily one holds for an hour.
- * Without this the frontend's 60s non-crypto refresh would re-fetch every
- * (symbol × timeframe) from Yahoo every single minute.
  */
 const YAHOO_TTL_MS: Record<string, number> = {
   "1m": 60_000,
@@ -36,7 +55,9 @@ const YAHOO_TTL_MS: Record<string, number> = {
 const YAHOO_TTL_FALLBACK_MS = 15 * 60_000;
 
 function ttlFor(type: KlineAssetType, interval: string): number {
-  return type === "crypto" ? CACHE_TTL_MS : YAHOO_TTL_MS[interval] ?? YAHOO_TTL_FALLBACK_MS;
+  return type === "crypto"
+    ? CRYPTO_TTL_MS[interval] ?? CRYPTO_TTL_DEFAULT_MS
+    : YAHOO_TTL_MS[interval] ?? YAHOO_TTL_FALLBACK_MS;
 }
 
 export interface Kline {
@@ -57,28 +78,38 @@ export interface KlineAsset {
 }
 
 interface CacheEntry {
+  /** Son uğurlu yenilənmə */
   at: number;
+  /** Son istifadə — LRU təmizləməsi üçün */
+  used: number;
   data: Kline[];
-  /** Per-entry lifetime — crypto and each Yahoo timeframe expire differently. */
-  ttl: number;
+  /** Upstream-də daha köhnə tarixçə yoxdur (istənəndən az qaytardı) */
+  exhausted: boolean;
 }
 
 const cache = new Map<string, CacheEntry>();
+const inflight = new Map<string, Promise<CacheEntry>>();
 const MAX_CACHE_ENTRIES = 1500;
-const FETCH_TIMEOUT_MS = 15_000;
+/** Köhnəlmiş seriya da dəyərlidir (artımlı yeniləmə və upstream xətasında ehtiyat), ona görə uzun saxlanılır */
+const IDLE_EVICT_MS = 30 * 60_000;
 
-/** Drop expired entries; if still over cap, drop oldest. Called on every write. */
+let counters = { hits: 0, incremental: 0, full: 0, staleServed: 0, failures: 0 };
+
 function pruneKlineCache(): void {
   const now = Date.now();
   for (const [key, entry] of cache) {
-    if (now - entry.at > entry.ttl) cache.delete(key);
+    if (now - entry.used > IDLE_EVICT_MS) cache.delete(key);
   }
-  while (cache.size > MAX_CACHE_ENTRIES) {
-    const oldest = cache.keys().next().value;
-    if (oldest === undefined) break;
-    cache.delete(oldest);
+  if (cache.size <= MAX_CACHE_ENTRIES) return;
+  // Ən az istifadə olunanları at
+  const byUse = [...cache.entries()].sort((a, b) => a[1].used - b[1].used);
+  for (const [key] of byUse) {
+    if (cache.size <= MAX_CACHE_ENTRIES) break;
+    if (!inflight.has(key)) cache.delete(key);
   }
 }
+
+setInterval(pruneKlineCache, 5 * 60_000).unref?.();
 
 const PREWARM_SYMBOLS = [
   "BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT",
@@ -100,90 +131,180 @@ export function normalizeKlineAsset(type: KlineAssetType, symbol: string): Kline
   return { id: `${type}:${sym}`, symbol: sym, type };
 }
 
-interface FetchKlineOpts {
+export interface FetchKlineOpts {
+  /** Keşi köhnə say — kriptoda bu yalnız artımlı yeniləmə deməkdir (ucuz) */
   bypassCache?: boolean;
   limit?: number;
+  /** Bu qədər yaşlı keş qəbul olunur (default: TF-ə görə TTL) */
+  maxAgeMs?: number;
+  /** Çağıran getdisə (SSE bağlandı) qalan tapşırıqları atla */
+  signal?: AbortSignal;
 }
 
-function parseRaw(raw: number[][]): Kline[] {
+function parseRaw(raw: (number | string)[][]): Kline[] {
   return raw.map((k) => ({
-    openTime: k[0],
+    openTime: Number(k[0]),
     open: parseFloat(String(k[1])),
     high: parseFloat(String(k[2])),
     low: parseFloat(String(k[3])),
     close: parseFloat(String(k[4])),
     volume: parseFloat(String(k[5])),
     takerBuyVolume: k[9] != null ? parseFloat(String(k[9])) : undefined,
-    closeTime: k[6],
+    closeTime: Number(k[6]),
   }));
 }
 
-async function fetchBinanceKline(
+async function binanceKlinePage(
   symbol: string,
   interval: string,
-  opts: FetchKlineOpts = {},
+  limit: number,
+  range: { startTime?: number; endTime?: number } = {},
 ): Promise<Kline[]> {
-  const limit = opts.limit ?? KLINE_LIMIT;
-  const base = symbol.replace(/USDT$/, "");
-  const key = cacheKey(`crypto:${base}`, interval);
-  // The cache only ever holds full KLINE_LIMIT series — serve smaller requests
-  // by slicing, never cache partial results (they would poison the batch path).
-  if (!opts.bypassCache && limit <= KLINE_LIMIT) {
-    const hit = cache.get(key);
-    if (hit && Date.now() - hit.at < hit.ttl && hit.data.length >= Math.min(limit, hit.data.length)) {
-      return limit < hit.data.length ? hit.data.slice(-limit) : hit.data;
-    }
-  }
+  // Built through URLSearchParams rather than interpolated: symbol arrives
+  // from the request body, and an unescaped "&" in it would append arbitrary
+  // parameters to the upstream call we make on the caller's behalf.
+  const params = new URLSearchParams({ symbol, interval, limit: String(limit) });
+  if (range.startTime != null) params.set("startTime", String(range.startTime));
+  if (range.endTime != null) params.set("endTime", String(range.endTime));
+  const raw = await binanceJson<(number | string)[][]>(
+    `${BINANCE_BASE}/klines?${params.toString()}`,
+    klineWeight(limit),
+  );
+  return parseRaw(raw);
+}
 
-  const maxPerReq = 1000;
+/** Sondan geriyə səhifələyərək `limit` şam çəkir */
+async function binanceFullSeries(symbol: string, interval: string, limit: number): Promise<{ data: Kline[]; exhausted: boolean }> {
   let all: Kline[] = [];
   let endTime: number | undefined;
+  let exhausted = false;
 
   while (all.length < limit) {
-    const batchSize = Math.min(maxPerReq, limit - all.length);
-    // Built through URLSearchParams rather than interpolated: symbol arrives
-    // from the request body, and an unescaped "&" in it would append arbitrary
-    // parameters to the upstream call we make on the caller's behalf.
-    const params = new URLSearchParams({
-      symbol,
-      interval,
-      limit: String(batchSize),
-    });
-    if (endTime != null) params.set("endTime", String(endTime));
-    const url = `${BINANCE_BASE}/klines?${params.toString()}`;
-
-    const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-    if (!res.ok) {
-      const body = await res.text().catch(() => "");
-      throw new Error(`Klines ${symbol}/${interval}: ${res.status} ${body.slice(0, 80)}`);
-    }
-    const raw = (await res.json()) as number[][];
-    const batch = parseRaw(raw);
-    if (batch.length === 0) break;
-
+    const batchSize = Math.min(1000, limit - all.length);
+    const batch = await binanceKlinePage(symbol, interval, batchSize, { endTime });
+    if (batch.length === 0) { exhausted = true; break; }
     all = batch.concat(all);
     endTime = batch[0].openTime - 1;
-    if (batch.length < batchSize) break;
+    if (batch.length < batchSize) { exhausted = true; break; }
+  }
+  return { data: dedupeSorted(all).slice(-limit), exhausted };
+}
+
+function dedupeSorted(list: Kline[]): Kline[] {
+  const byTime = new Map<number, Kline>();
+  for (const k of list) byTime.set(k.openTime, k);
+  return [...byTime.values()].sort((a, b) => a.openTime - b.openTime);
+}
+
+/**
+ * Keşdəki seriyanı sonuncu (bəlkə hələ açıq olan) şamdan başlayaraq yeniləyir.
+ * Sonuncu şam həmişə yenidən çəkilir, çünki keşə açıq halda düşmüş ola bilər.
+ */
+async function binanceIncremental(symbol: string, interval: string, entry: CacheEntry): Promise<Kline[] | null> {
+  const last = entry.data[entry.data.length - 1];
+  const tfMs = INTERVAL_MS[interval];
+  if (!last || !tfMs) return null;
+  const missing = Math.ceil((Date.now() - last.openTime) / tfMs) + 2;
+  if (missing > 1000) return null; // çox köhnədir — tam yüklə
+  const fresh = await binanceKlinePage(symbol, interval, Math.max(2, missing), { startTime: last.openTime });
+  if (fresh.length === 0) return entry.data;
+  const keepUntil = fresh[0].openTime;
+  const head = entry.data.filter((k) => k.openTime < keepUntil);
+  const merged = head.concat(fresh);
+  return merged.length > MAX_STORED_BARS ? merged.slice(-MAX_STORED_BARS) : merged;
+}
+
+function deepEnough(entry: CacheEntry, limit: number): boolean {
+  return entry.exhausted || entry.data.length >= limit;
+}
+
+/**
+ * Bir (asset, interval) seriyasını təmin edir: keş → artımlı yeniləmə → tam
+ * yükləmə. Eyni açar üçün eyni anda gələn sorğular BİR upstream işini bölüşür
+ * (əvvəllər chart + 4x4 trend + cədvəl eyni seriyanı ayrı-ayrı çəkirdi).
+ * Upstream uğursuz olsa, köhnə keş varsa o qaytarılır — boş qrafik əvəzinə.
+ */
+async function ensureSeries(asset: KlineAsset, interval: string, limit: number, maxAgeMs: number): Promise<Kline[]> {
+  const key = cacheKey(asset.id, interval);
+  const want = Math.min(MAX_STORED_BARS, Math.max(1, limit));
+
+  for (let round = 0; round < 3; round++) {
+    const entry = cache.get(key);
+    if (entry) entry.used = Date.now();
+    if (entry && deepEnough(entry, want) && Date.now() - entry.at <= maxAgeMs) {
+      counters.hits++;
+      return entry.data.length > want ? entry.data.slice(-want) : entry.data;
+    }
+
+    const running = inflight.get(key);
+    if (running) {
+      // Başqa sorğu artıq yeniləyir — onu gözlə və yenidən yoxla
+      await running.catch(() => undefined);
+      const after = cache.get(key);
+      if (after && deepEnough(after, want) && Date.now() - after.at <= Math.max(maxAgeMs, 2_000)) {
+        counters.hits++;
+        return after.data.length > want ? after.data.slice(-want) : after.data;
+      }
+      continue;
+    }
+
+    const job = refreshSeries(asset, interval, want, entry);
+    inflight.set(key, job);
+    try {
+      const fresh = await job;
+      return fresh.data.length > want ? fresh.data.slice(-want) : fresh.data;
+    } catch (err) {
+      counters.failures++;
+      if (entry && entry.data.length > 0) {
+        counters.staleServed++;
+        if (!(err instanceof BinanceUnavailableError)) {
+          logger.warn({ err, event: "kline_stale_served", key }, "Upstream failed, serving cached series");
+        }
+        return entry.data.length > want ? entry.data.slice(-want) : entry.data;
+      }
+      throw err;
+    } finally {
+      inflight.delete(key);
+    }
+  }
+  // Çox nadir: hər dövrdə başqası yeniləyirdi — nə varsa onu ver
+  const entry = cache.get(key);
+  if (entry) return entry.data.slice(-want);
+  throw new Error(`Kline series unavailable: ${key}`);
+}
+
+async function refreshSeries(asset: KlineAsset, interval: string, want: number, entry: CacheEntry | undefined): Promise<CacheEntry> {
+  const key = cacheKey(asset.id, interval);
+  let next: CacheEntry;
+
+  if (asset.type === "crypto") {
+    let data: Kline[] | null = null;
+    let exhausted = entry?.exhausted ?? false;
+    if (entry && deepEnough(entry, want)) {
+      data = await binanceIncremental(asset.symbol, interval, entry);
+      if (data) counters.incremental++;
+    }
+    if (!data) {
+      counters.full++;
+      const full = await binanceFullSeries(asset.symbol, interval, Math.max(want, KLINE_LIMIT));
+      data = full.data;
+      exhausted = full.exhausted;
+    }
+    next = { at: Date.now(), used: Date.now(), data, exhausted };
+  } else {
+    counters.full++;
+    // Yahoo sabit "range" qaytarır — daha dərin tarixçə yoxdur.
+    const data = await fetchYahooKlines(asset.type, asset.symbol, interval, MAX_STORED_BARS);
+    next = { at: Date.now(), used: Date.now(), data, exhausted: true };
   }
 
-  // Deduplicate by openTime (overlap between pages)
-  const seen = new Set<number>();
-  const data: Kline[] = [];
-  for (const k of all) {
-    if (seen.has(k.openTime)) continue;
-    seen.add(k.openTime);
-    data.push(k);
+  // Boş cavab mövcud seriyanı silməsin (Yahoo bəzən boş "result" qaytarır)
+  if (next.data.length === 0 && entry && entry.data.length > 0) {
+    throw new Error(`Empty upstream series for ${key}`);
   }
-  data.sort((a, b) => a.openTime - b.openTime);
-  const trimmed = data.length > limit ? data.slice(-limit) : data;
-
-  // Only cache full-size series — a short fetch stored under the shared key
-  // would later be served to the heatmap as if it were the full history.
-  if (limit === KLINE_LIMIT) {
-    cache.set(key, { at: Date.now(), data: trimmed, ttl: CACHE_TTL_MS });
-    pruneKlineCache();
-  }
-  return trimmed;
+  cache.set(key, next);
+  if (cache.size > MAX_CACHE_ENTRIES) pruneKlineCache();
+  return next;
 }
 
 async function fetchAssetKline(
@@ -192,38 +313,23 @@ async function fetchAssetKline(
   opts: FetchKlineOpts = {},
 ): Promise<Kline[]> {
   const limit = opts.limit ?? KLINE_LIMIT;
-  const key = cacheKey(asset.id, interval);
-  if (!opts.bypassCache && limit <= KLINE_LIMIT) {
-    const hit = cache.get(key);
-    if (hit && Date.now() - hit.at < hit.ttl) {
-      return limit < hit.data.length ? hit.data.slice(-limit) : hit.data;
-    }
-  }
-
-  const data = asset.type === "crypto"
-    ? await fetchBinanceKline(asset.symbol, interval, { bypassCache: true, limit })
-    : await fetchYahooKlines(asset.type, asset.symbol, interval, limit);
-
-  if (limit === KLINE_LIMIT) {
-    cache.set(key, { at: Date.now(), data, ttl: ttlFor(asset.type, interval) });
-    pruneKlineCache();
-  }
-  return data;
-}
-
-/** Legacy Binance-only fetch */
-async function fetchKline(symbol: string, interval: string): Promise<Kline[]> {
-  return fetchBinanceKline(symbol, interval);
+  const maxAge = opts.bypassCache ? 0 : opts.maxAgeMs ?? ttlFor(asset.type, interval);
+  // Yahoo üçün bypass tam yenidən yükləmə deməkdir və rate-limit riski var —
+  // ən azı 1m TTL-i qoruyuruq.
+  const effectiveMaxAge = asset.type === "crypto" ? maxAge : Math.max(maxAge, 60_000);
+  return ensureSeries(asset, interval, limit, effectiveMaxAge);
 }
 
 async function runPool<T>(
   items: T[],
   concurrency: number,
   worker: (item: T) => Promise<void>,
+  signal?: AbortSignal,
 ): Promise<void> {
   let idx = 0;
   async function next(): Promise<void> {
     while (idx < items.length) {
+      if (signal?.aborted) return;
       const i = idx++;
       await worker(items[i]);
     }
@@ -283,21 +389,19 @@ export async function batchFetchKlinesForAssets(
     }
   };
 
-  // Separate pools per upstream: Yahoo tasks wait on their own concurrency gate,
-  // and sharing one pool would let them hold every slot while Binance tasks —
-  // the bulk of a heatmap refresh — sit idle behind them.
   const cryptoTasks = tasks.filter(t => t.asset.type === "crypto");
   const yahooTasks = tasks.filter(t => t.asset.type !== "crypto");
   await Promise.all([
-    runPool(cryptoTasks, MAX_CONCURRENT, runTask),
-    runPool(yahooTasks, YAHOO_TASK_CONCURRENT, runTask),
+    runPool(cryptoTasks, MAX_CONCURRENT, runTask, opts.signal),
+    runPool(yahooTasks, YAHOO_TASK_CONCURRENT, runTask, opts.signal),
   ]);
 
-  logger.info({
+  logger.debug({
     event: "klines_assets_batch_done",
     assets: total,
     intervals: intervalCount,
-    requests: tasks.length,
+    series: tasks.length,
+    aborted: opts.signal?.aborted ?? false,
     ms: Date.now() - started,
   });
 
@@ -311,10 +415,12 @@ export async function fetchSingleAssetKlines(
   limit = KLINE_LIMIT,
 ): Promise<Kline[]> {
   const asset = normalizeKlineAsset(type, symbol);
-  // Binance is cheap enough to always answer a chart from source. Yahoo is not,
-  // and this endpoint is hit again on every timeframe switch in the chart UI,
-  // so non-crypto charts are served from the same TTL cache as the heatmap.
-  return fetchAssetKline(asset, interval, { bypassCache: asset.type === "crypto", limit });
+  // Chart həmişə təzə olmalıdır, amma kriptoda "təzə" artımlı yeniləmə ilə
+  // ucuzdur; Yahoo isə cədvəllə eyni TTL keşindən verilir.
+  return fetchAssetKline(asset, interval, {
+    limit,
+    maxAgeMs: asset.type === "crypto" ? CHART_MAX_AGE_MS : undefined,
+  });
 }
 
 /**
@@ -330,81 +436,28 @@ export async function fetchCachedAssetKlines(
   return fetchAssetKline(normalizeKlineAsset(type, symbol), interval);
 }
 
-export async function batchFetchKlines(
-  symbols: string[],
-  intervals: string[],
-  onSymbol?: (
-    symbol: string,
-    klines: Record<string, Kline[]>,
-    done: number,
-    total: number,
-  ) => void,
-): Promise<Record<string, Record<string, Kline[]>>> {
-  const result: Record<string, Record<string, Kline[]>> = {};
-  const intervalCount = intervals.length;
-  const total = symbols.length;
-  let done = 0;
-  const started = Date.now();
-
-  for (const symbol of symbols) {
-    result[symbol] = {};
-  }
-
-  type Task = { symbol: string; interval: string };
-  const tasks: Task[] = [];
-  for (const symbol of symbols) {
-    for (const interval of intervals) {
-      tasks.push({ symbol, interval });
-    }
-  }
-
-  const completedIntervals = new Map<string, number>();
-
-  await runPool(tasks, MAX_CONCURRENT, async ({ symbol, interval }) => {
-    try {
-      result[symbol][interval] = await fetchKline(symbol, interval);
-    } catch {
-      result[symbol][interval] = [];
-    }
-    const count = (completedIntervals.get(symbol) ?? 0) + 1;
-    completedIntervals.set(symbol, count);
-    if (count === intervalCount) {
-      done++;
-      try {
-        onSymbol?.(symbol, result[symbol], done, total);
-      } catch {
-        // Callback failures must not abort the remaining pool tasks.
-      }
-    }
-  });
-
-  logger.info({
-    event: "klines_batch_done",
-    symbols: total,
-    intervals: intervalCount,
-    requests: tasks.length,
-    ms: Date.now() - started,
-  });
-
-  return result;
+export function getKlineCacheStats() {
+  return {
+    entries: cache.size,
+    inflight: inflight.size,
+    counters,
+    cryptoTtlMs: CRYPTO_TTL_MS,
+    yahooTtlMs: YAHOO_TTL_MS,
+    binance: getBinanceGateStats(),
+  };
 }
 
-export function getKlineCacheStats() {
-  return { entries: cache.size, ttlMs: CACHE_TTL_MS, yahooTtlMs: YAHOO_TTL_MS };
+/** Yalnız testlər üçün */
+export function __resetKlineCache(): void {
+  cache.clear();
+  inflight.clear();
+  counters = { hits: 0, incremental: 0, full: 0, staleServed: 0, failures: 0 };
 }
 
 /** Server start-da top coinləri cache-ə yüklə — ilk istifadəçi gözləmir */
 export function prewarmKlineCache(): void {
-  const tasks = PREWARM_SYMBOLS.flatMap((symbol) =>
-    PREWARM_INTERVALS.map((interval) => ({ symbol, interval })),
-  );
-  void runPool(tasks, MAX_CONCURRENT, async ({ symbol, interval }) => {
-    try {
-      await fetchKline(symbol, interval);
-    } catch {
-      /* ignore prewarm failures */
-    }
-  }).then(() => {
-    logger.info({ event: "klines_prewarm_done", entries: cache.size });
-  });
+  const assets = PREWARM_SYMBOLS.map((s) => normalizeKlineAsset("crypto", s));
+  void batchFetchKlinesForAssets(assets, PREWARM_INTERVALS)
+    .then(() => logger.info({ event: "klines_prewarm_done", entries: cache.size }))
+    .catch(() => { /* ignore prewarm failures */ });
 }

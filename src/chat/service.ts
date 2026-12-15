@@ -82,7 +82,21 @@ export class UpstreamError extends Error {
 /** Free tiers throttle aggressively, so a single 429 must not become an error. */
 const MAX_ATTEMPTS = envInt("CHAT_MAX_ATTEMPTS", 3);
 
-const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+/** Gözləmə abort olunanda dərhal kəsilir (müştəri getdisə retry gözləməsin) */
+const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
+  if (signal?.aborted) { reject(signal.reason); return; }
+  const t = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+  const onAbort = () => { clearTimeout(t); reject(signal?.reason); };
+  signal?.addEventListener("abort", onAbort, { once: true });
+});
+
+function withTimeout(signal: AbortSignal | undefined, ms: number): AbortSignal {
+  const timeout = AbortSignal.timeout(ms);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+/** Axında iki parça arasında maksimum sükut — dayanmış upstream socket-i tutmasın */
+const STREAM_IDLE_MS = 30_000;
 
 async function postOnce(
   provider: ResolvedProvider,
@@ -93,7 +107,9 @@ async function postOnce(
     method: "POST",
     headers: headers(provider),
     body: JSON.stringify(body),
-    signal: signal ?? AbortSignal.timeout(envInt("CHAT_TIMEOUT_MS", 60_000)),
+    // Həm müştəri abort-u, həm də timeout: əvvəl signal verilən kimi (SSE
+    // yolunda həmişə) timeout ümumiyyətlə tətbiq olunmurdu.
+    signal: withTimeout(signal, envInt("CHAT_TIMEOUT_MS", 60_000)),
   });
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
@@ -136,7 +152,7 @@ async function post(
         const hinted = (err as { retryAfterMs?: number }).retryAfterMs;
         // Cap the server's hint: a provider asking for 60s is telling us to use
         // the next provider, not to hold the request open for a minute.
-        await sleep(Math.min(hinted ?? 400 * 2 ** (attempt - 1), 2_000));
+        await sleep(Math.min(hinted ?? 400 * 2 ** (attempt - 1), 2_000), signal);
       }
     }
     logger.warn(
@@ -177,7 +193,13 @@ export async function* streamChatDeltas(
 
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      let idle: ReturnType<typeof setTimeout> | undefined;
+      const { done, value } = await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => {
+          idle = setTimeout(() => reject(new UpstreamError(504, "chat stream idle timeout")), STREAM_IDLE_MS);
+        }),
+      ]).finally(() => clearTimeout(idle));
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
 
@@ -203,7 +225,8 @@ export async function* streamChatDeltas(
       }
     }
   } finally {
-    reader.releaseLock();
+    // cancel(): upstream bağlantısı da bağlansın (releaseLock bağlamır)
+    await reader.cancel().catch(() => undefined);
   }
 }
 

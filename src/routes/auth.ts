@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { Router, type IRouter } from "express";
-import { authMiddleware } from "../middleware/auth";
+import { authMiddleware, forgetTokenVersion } from "../middleware/auth";
+import { prisma } from "../db/prisma";
 import { validateBody } from "../middleware/validate";
 import { envInt, rateLimit } from "../middleware/rateLimit";
 import { checkAccountLock, recordAuthFailure, recordAuthSuccess } from "../middleware/bruteForce";
@@ -109,7 +110,7 @@ async function handleResend(req: import("express").Request, res: import("express
 async function handleLogin(req: import("express").Request, res: import("express").Response) {
   const accountId = sanitizeEmail(String(req.body?.email ?? ""));
 
-  const lock = checkAccountLock(accountId);
+  const lock = checkAccountLock(accountId, req.ip);
   if (lock.locked) {
     res.setHeader("Retry-After", String(lock.retryAfterSec));
     // Deliberately the same wording whether or not the account exists: the
@@ -120,7 +121,7 @@ async function handleLogin(req: import("express").Request, res: import("express"
 
   try {
     const result = await authService.login(req.body);
-    recordAuthSuccess(accountId);
+    recordAuthSuccess(accountId, req.ip);
     res.json({
       message: "Login successful",
       user: result.user,
@@ -128,7 +129,7 @@ async function handleLogin(req: import("express").Request, res: import("express"
     });
   } catch (err) {
     if (err instanceof AppError && err.statusCode === 401) {
-      recordAuthFailure(accountId);
+      recordAuthFailure(accountId, req.ip);
       logger.warn(
         { event: "auth_login_failed", account: accountTag(accountId), ip: req.ip },
         "Failed login attempt",
@@ -148,7 +149,20 @@ router.post("/resend-verification", resendLimiter, validateBody(resendVerificati
 router.post("/login", loginLimiter, validateBody(loginSchema), handleLogin);
 router.post("/sign-in", loginLimiter, validateBody(loginSchema), handleLogin);
 
-router.post("/logout", authMiddleware, (_req, res) => {
+/**
+ * Logout tokeni həqiqətən ləğv edir: tokenVersion artırılır, bu istifadəçinin
+ * bütün köhnə tokenləri (bütün cihazlarda) etibarsız olur.
+ */
+router.post("/logout", authMiddleware, async (req, res) => {
+  try {
+    await prisma.user.update({
+      where: { id: req.user!.userId },
+      data: { tokenVersion: { increment: 1 } },
+    });
+    forgetTokenVersion(req.user!.userId);
+  } catch (err) {
+    logger.error({ err, event: "logout_revoke_failed" }, "Could not revoke tokens on logout");
+  }
   res.json({ message: "Logged out successfully" });
 });
 

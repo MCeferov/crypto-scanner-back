@@ -56,3 +56,38 @@ export function renderVerificationEmail(locale: Locale, code: string, ttlMinutes
 
   return { subject: c.subject, text, html };
 }
+
+const EXISTS_COPY: Record<Locale, { subject: string; body: string; ignore: string }> = {
+  az: {
+    subject: "Crypto Scanner — hesabınız artıq var",
+    body: "Bu e-poçt ünvanı ilə qeydiyyat cəhdi oldu, amma hesabınız artıq mövcuddur. Daxil olmaq üçün giriş səhifəsindən istifadə edin.",
+    ignore: "Bu cəhdi siz etməmisinizsə, bu məktubu nəzərə almayın — hesabınızda heç nə dəyişməyib.",
+  },
+  en: {
+    subject: "Crypto Scanner — you already have an account",
+    body: "Someone tried to sign up with this email address, but an account already exists. Use the sign-in page to log in.",
+    ignore: "If this wasn't you, ignore this email — nothing about your account has changed.",
+  },
+  ru: {
+    subject: "Crypto Scanner — у вас уже есть аккаунт",
+    body: "Была попытка регистрации с этим адресом, но аккаунт уже существует. Войдите через страницу входа.",
+    ignore: "Если это были не вы, проигнорируйте письмо — в вашем аккаунте ничего не изменилось.",
+  },
+  tr: {
+    subject: "Crypto Scanner — zaten bir hesabınız var",
+    body: "Bu e-posta adresiyle kayıt denemesi yapıldı, ancak hesap zaten mevcut. Giriş sayfasından oturum açın.",
+    ignore: "Bu siz değilseniz bu e-postayı yok sayın — hesabınızda hiçbir şey değişmedi.",
+  },
+};
+
+/** Qeydiyyatlı ünvana təkrar signup: kod yox, xəbərdarlıq (enumeration-a qarşı) */
+export function renderAccountExistsEmail(locale: Locale): RenderedEmail {
+  const c = EXISTS_COPY[locale] ?? EXISTS_COPY.en;
+  return {
+    subject: c.subject,
+    text: `${c.body}\n\n${c.ignore}\n`,
+    html:
+      `<div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px">` +
+      `<p>${c.body}</p><p style="color:#888;font-size:12px">${c.ignore}</p></div>`,
+  };
+}
