@@ -1,6 +1,7 @@
 import { Router, type IRouter, type Request, type Response } from "express";
 import { envInt, rateLimit } from "../middleware/rateLimit.js";
 import { logger } from "../lib/logger.js";
+import { compressJson } from "../middleware/compress.js";
 import { TREND_TIMEFRAME_LADDER, type TrendTimeframe } from "../indicators/trend4x4.js";
 import { getTrend4x4 } from "../services/trend4x4Service.js";
 import type { KlineAssetType } from "../services/klineBatchService.js";
@@ -32,7 +33,7 @@ const DEFAULT_LIMIT = 1000;
  * Trend xətləri, BUY/SELL siqnalları və 4 timeframe-lik trend cədvəli.
  * Bütün hesablama burada aparılır — frontend yalnız vizuallaşdırır.
  */
-router.get("/trend4x4", indicatorLimiter, async (req: Request, res: Response) => {
+router.get("/trend4x4", indicatorLimiter, compressJson, async (req: Request, res: Response) => {
   const type = String(req.query.type ?? "crypto").toLowerCase() as KlineAssetType;
   let symbol = String(req.query.symbol ?? "").toUpperCase();
   const interval = String(req.query.interval ?? "1h");

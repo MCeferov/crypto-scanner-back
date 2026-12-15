@@ -21,10 +21,15 @@ export abstract class BaseProvider implements MarketDataProvider {
     return [];
   }
 
+  /**
+   * Yalnız istənən simvolu soruşur. Əvvəl provayderin TAM default siyahısı
+   * çəkilib içində axtarılırdı: siyahıda olmayan simvol 404 alırdı, hər yeni
+   * simvol isə Yahoo-ya ~24, AlphaVantage-ə 5 sorğu (gündəlik kvota) yandırırdı.
+   */
   async getAsset(symbol: string, assetClass: AssetClass): Promise<NormalizedAsset | null> {
-    const list = await this.fetchByClass(assetClass);
     const upper = symbol.toUpperCase();
-    return list.find(a => a.symbol.toUpperCase() === upper) ?? null;
+    const list = await this.fetchByClass(assetClass, [upper]);
+    return list.find(a => a.symbol.toUpperCase() === upper.replace(/USDT$/, '') || a.symbol.toUpperCase() === upper) ?? null;
   }
 
   async healthCheck(): Promise<boolean> {
@@ -36,12 +41,12 @@ export abstract class BaseProvider implements MarketDataProvider {
     }
   }
 
-  protected async fetchByClass(assetClass: AssetClass): Promise<NormalizedAsset[]> {
+  protected async fetchByClass(assetClass: AssetClass, symbols?: string[]): Promise<NormalizedAsset[]> {
     switch (assetClass) {
-      case 'crypto': return this.getCryptoMarkets();
-      case 'stocks': return this.getStocks();
-      case 'forex': return this.getForex();
-      case 'commodities': return this.getCommodities();
+      case 'crypto': return this.getCryptoMarkets(symbols?.map(x => x.replace(/USDT$/, '')));
+      case 'stocks': return this.getStocks(symbols);
+      case 'forex': return this.getForex(symbols);
+      case 'commodities': return this.getCommodities(symbols);
     }
   }
 

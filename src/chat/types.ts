@@ -11,8 +11,13 @@ export const chatMessageSchema = z.object({
 });
 
 export const chatContextSchema = z.object({
-  path: z.string().max(200).optional(),
-  symbol: z.string().max(24).optional(),
+  // Bu sahələr sistem prompt-a düşür — sərbəst mətn (yeni sətir, təlimat)
+  // qəbul edilmir, yalnız marşrut və ticker formatı.
+  // Uyğun gəlməyən dəyər atılır (sorğu yıxılmır, sadəcə kontekst olmur).
+  path: z.string().max(200).optional()
+    .transform(v => (v && /^\/[A-Za-z0-9/._%:-]*$/.test(v) ? v : undefined)),
+  symbol: z.string().max(24).optional()
+    .transform(v => (v && /^[A-Za-z0-9][A-Za-z0-9.\-]{0,23}$/.test(v) ? v : undefined)),
   locale: z.string().max(12).optional(),
 });
 
@@ -40,7 +45,10 @@ export type ChatRequest = z.infer<typeof chatRequestSchema>;
 export function trimHistory(messages: ChatMessage[], limit: number): ChatMessage[] {
   const tail = messages.slice(-limit);
   const firstUser = tail.findIndex(m => m.role === "user");
-  return firstUser <= 0 ? tail : tail.slice(firstUser);
+  // İstifadəçi mesajı yoxdursa göndərməyə dəyməz (upstream 400 verir və hər
+  // provayder ayrıca pullu cəhd edilirdi) — boş qaytar, route 400 cavablasın.
+  if (firstUser === -1) return [];
+  return firstUser === 0 ? tail : tail.slice(firstUser);
 }
 
 /** Normalise the UI locale, ignoring anything we have no wording for. */

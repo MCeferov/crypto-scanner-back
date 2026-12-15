@@ -79,11 +79,14 @@ export class FmpProvider extends BaseProvider {
       const data = await fetchJson<FmpQuote[]>(
         `https://financialmodelingprep.com/api/v3/quotes/commodity?apikey=${this.apiKey}`,
       );
+      // Dəqiq FMP simvolları: əvvəl ad/simvolda "gold|silver" axtarılıb ilk iki
+      // nəticə götürülürdü — iki qızıl kontraktı GOLD+GOLD, ya da yalnız
+      // simvolla tapılan qızıl SILVER kimi etiketlənə bilirdi.
+      const FMP_SYMBOLS: Record<string, 'GOLD' | 'SILVER'> = { GCUSD: 'GOLD', SIUSD: 'SILVER' };
       return data
-        .filter(q => /gold|silver/i.test(q.name) || /gold|silver/i.test(q.symbol))
-        .slice(0, 2)
+        .filter(q => q.symbol in FMP_SYMBOLS)
         .map(q => ({
-          symbol: /gold/i.test(q.name) ? 'GOLD' : 'SILVER',
+          symbol: FMP_SYMBOLS[q.symbol],
           name: q.name,
           price: q.price,
           change24h: q.changesPercentage,

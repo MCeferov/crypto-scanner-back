@@ -4,6 +4,8 @@ export interface JwtPayload {
   userId: string;
   email: string;
   username: string;
+  /** Token versiyası — istifadəçinin tokenVersion-u ilə üst-üstə düşməlidir (logout ləğv edir) */
+  tv?: number;
 }
 
 function getSecret(): string {

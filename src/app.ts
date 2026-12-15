@@ -8,7 +8,8 @@ import { logger } from "./lib/logger";
 import { envInt, rateLimit } from "./middleware/rateLimit";
 
 const app: Express = express();
-const isProd = process.env.NODE_ENV === "production";
+import { isProductionLike } from "./lib/runtimeEnv";
+const isProd = isProductionLike();
 
 /**
  * Railway terminates TLS in front of this process, so X-Forwarded-* has to be

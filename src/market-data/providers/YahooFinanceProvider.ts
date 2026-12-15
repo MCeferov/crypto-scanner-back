@@ -12,6 +12,7 @@ import { ProviderError } from '../types.js';
 interface YahooChartMeta {
   regularMarketPrice: number;
   chartPreviousClose?: number;
+  previousClose?: number;
   regularMarketVolume?: number;
   marketCap?: number;
   longName?: string;
@@ -37,12 +38,15 @@ export class YahooFinanceProvider extends BaseProvider {
 
   private async fetchYahoo(symbol: string): Promise<NormalizedAsset | null> {
     const data = await fetchJson<YahooChartResponse>(
-      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&range=2d`,
+      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&range=1d`,
       { headers: YAHOO_HEADERS },
     );
     const meta = data.chart?.result?.[0]?.meta;
     if (!meta?.regularMarketPrice) return null;
-    const prev = meta.chartPreviousClose ?? meta.regularMarketPrice;
+    // range=1d: chartPreviousClose = əvvəlki sessiyanın bağlanışı. Əvvəl
+    // range=2d idi və bu, 2 sessiya əvvəlki bağlanış idi — "24h" dəyişmə
+    // əslində 2 günlük dəyişmə göstərirdi.
+    const prev = meta.previousClose ?? meta.chartPreviousClose ?? meta.regularMarketPrice;
     const change = prev ? ((meta.regularMarketPrice - prev) / prev) * 100 : 0;
     return {
       symbol: symbol.replace('=X', '').replace('=F', ''),

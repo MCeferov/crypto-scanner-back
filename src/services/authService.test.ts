@@ -140,10 +140,18 @@ describe("signup", () => {
     assert.match(rec.codeHash, /^[0-9a-f]{64}$/);
   });
 
-  it("rejects an email that is already verified", async () => {
+  it("does not reveal a registered email: generic answer, owner gets a notice, nothing changes", async () => {
     await t.svc.signup(signupInput);
     await t.svc.verifyEmail({ email: signupInput.email, code: t.lastCode() });
-    await rejectsWith(t.svc.signup({ ...signupInput, username: "other" }), 409, "EMAIL_EXISTS");
+    const before = t.sent.length;
+    const res = await t.svc.signup({ ...signupInput, username: "other", password: "attackerpass1" });
+    assert.equal(res.verification.verificationRequired, true);
+    assert.equal(res.user.emailVerified, false);
+    assert.equal(t.sent.length, before + 1);
+    assert.doesNotMatch(t.sent.at(-1)!.text, /\b\d{6}\b/, "no code in the account-exists mail");
+    // original password still works, attacker's does not
+    assert.ok((await t.svc.login({ email: signupInput.email, password: "password123" })).token);
+    await rejectsWith(t.svc.login({ email: signupInput.email, password: "attackerpass1" }), 401, "INVALID_CREDENTIALS");
   });
 
   it("rejects a username held by a verified user", async () => {
@@ -152,9 +160,21 @@ describe("signup", () => {
     await rejectsWith(t.svc.signup({ ...signupInput, email: "b@example.com" }), 409, "USERNAME_EXISTS");
   });
 
-  it("lets a new signup take over an unverified email (no squatting) with the new password", async () => {
+  it("does NOT let a different password take over a pending email while its code is live", async () => {
     await t.svc.signup(signupInput);
+    const victimCode = t.lastCode();
     t.advance(61);
+    const sentBefore = t.sent.length;
+    await t.svc.signup({ ...signupInput, password: "attackerpass1" });
+    assert.equal(t.sent.length, sentBefore, "no new code mailed");
+    await t.svc.verifyEmail({ email: signupInput.email, code: victimCode });
+    assert.ok((await t.svc.login({ email: signupInput.email, password: "password123" })).token);
+    await rejectsWith(t.svc.login({ email: signupInput.email, password: "attackerpass1" }), 401, "INVALID_CREDENTIALS");
+  });
+
+  it("lets a new signup take over an abandoned (expired-code) pending email with the new password", async () => {
+    await t.svc.signup(signupInput);
+    t.advance(11 * 60);
     await t.svc.signup({ ...signupInput, password: "newpassword99" });
     assert.equal(t.users.size, 1);
     await t.svc.verifyEmail({ email: signupInput.email, code: t.lastCode() });
@@ -163,8 +183,15 @@ describe("signup", () => {
     await rejectsWith(t.svc.login({ email: signupInput.email, password: "password123" }), 401, "INVALID_CREDENTIALS");
   });
 
-  it("lets a new signup take an unverified username", async () => {
+  it("protects a pending username while its code is live", async () => {
     await t.svc.signup(signupInput);
+    await rejectsWith(t.svc.signup({ ...signupInput, email: "b@example.com" }), 409, "USERNAME_EXISTS");
+    assert.equal(t.users.size, 1);
+  });
+
+  it("lets a new signup take an abandoned unverified username", async () => {
+    await t.svc.signup(signupInput);
+    t.advance(11 * 60);
     await t.svc.signup({ ...signupInput, email: "b@example.com" });
     assert.equal(t.users.size, 1);
     assert.equal([...t.users.values()][0].email, "b@example.com");

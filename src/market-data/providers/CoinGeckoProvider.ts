@@ -30,11 +30,25 @@ export class CoinGeckoProvider extends BaseProvider {
 
   override async getCryptoMarkets(symbols = DEFAULT_CRYPTO_SYMBOLS): Promise<NormalizedAsset[]> {
     try {
-      const ids = symbols.map(s => SYMBOL_TO_ID[s.toUpperCase()] ?? s.toLowerCase()).join(',');
-      const data = await fetchJson<CoinGeckoMarket[]>(
-        `${this.baseUrl}/coins/markets?vs_currency=usd&ids=${ids}&order=market_cap_desc&sparkline=false`,
-      );
-      return data.map(c => ({
+      // Bilinən simvollar dəqiq id ilə, qalanları CoinGecko-nun `symbols`
+      // parametri ilə (əvvəl simvol kiçik hərflə id kimi təxmin edilirdi —
+      // TON kimi tickerlər yanlış coin-ə və ya heç nəyə düşürdü).
+      const upper = symbols.map(s => s.toUpperCase());
+      const ids = upper.filter(s => SYMBOL_TO_ID[s]).map(s => SYMBOL_TO_ID[s]);
+      const rest = upper.filter(s => !SYMBOL_TO_ID[s]).map(s => s.toLowerCase());
+      const qs = new URLSearchParams({ vs_currency: 'usd', order: 'market_cap_desc', sparkline: 'false' });
+      if (ids.length) qs.set('ids', ids.join(','));
+      if (rest.length) qs.set('symbols', rest.join(','));
+      const data = await fetchJson<CoinGeckoMarket[]>(`${this.baseUrl}/coins/markets?${qs.toString()}`);
+      // Eyni simvollu bir neçə coin ola bilər — market cap-ə görə ilki (ən böyüyü) qalır
+      const seen = new Set<string>();
+      const unique = data.filter(c => {
+        const k = c.symbol.toUpperCase();
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+      return unique.map(c => ({
         symbol: c.symbol.toUpperCase(),
         name: c.name,
         price: c.current_price,

@@ -1,6 +1,7 @@
 import { Router, type IRouter } from "express";
 import { envInt, rateLimit } from "../middleware/rateLimit.js";
 import { logger } from "../lib/logger.js";
+import { BinanceHttpError, BinanceUnavailableError, binanceJson, klineWeight } from "../lib/binanceGate.js";
 
 const router: IRouter = Router();
 const BINANCE_BASE = process.env.BINANCE_API_BASE ?? "https://api.binance.com/api/v3";
@@ -35,7 +36,8 @@ const PARAM_RULES: Record<string, RegExp> = {
 const MAX_KLINE_LIMIT = 1000;
 
 const MAX_CACHE_ENTRIES = 500;
-const UPSTREAM_TIMEOUT_MS = 10_000;
+/** Upstream xətasında bu qədər köhnə cavab da qaytarıla bilər (boş ekran əvəzinə) */
+const STALE_MAX_MS = 10 * 60_000;
 
 /**
  * The proxy spends our upstream quota on behalf of anonymous callers, so it
@@ -49,19 +51,31 @@ const proxyLimiter = rateLimit({
   keyPrefix: "market:binance-proxy",
 });
 
-const cache = new Map<string, { at: number; status: number; body: string }>();
+const cache = new Map<string, { at: number; body: string }>();
+const inflight = new Map<string, Promise<string>>();
 
 function cacheTtl(path: string): number {
   if (path === "ticker/24hr") return 30_000;
+  if (path === "ticker/price") return 5_000;
   if (path === "klines") return 12_000;
+  if (path === "exchangeInfo") return 10 * 60_000;
   return 0;
+}
+
+/** Binance-in endpoint weight-ləri (ban qorumasında büdcə təxmini üçün) */
+function requestWeight(path: string, qs: URLSearchParams): number {
+  if (path === "klines") return klineWeight(Number(qs.get("limit") ?? 500));
+  if (path === "ticker/24hr") return qs.has("symbol") ? 2 : qs.has("symbols") ? 40 : 80;
+  if (path === "ticker/price") return qs.has("symbol") ? 2 : 4;
+  if (path === "exchangeInfo") return 20;
+  return 1;
 }
 
 /** Evict expired entries; if still over cap, drop oldest (Map preserves insertion order). */
 function pruneCache(): void {
   const now = Date.now();
   for (const [key, entry] of cache) {
-    if (now - entry.at > 60_000) cache.delete(key);
+    if (now - entry.at > STALE_MAX_MS) cache.delete(key);
   }
   while (cache.size > MAX_CACHE_ENTRIES) {
     const oldest = cache.keys().next().value;
@@ -97,39 +111,52 @@ router.get(/.*/, proxyLimiter, async (req, res) => {
   const cacheKey = url;
   const ttl = cacheTtl(subPath);
 
-  if (ttl > 0) {
-    const hit = cache.get(cacheKey);
-    if (hit && Date.now() - hit.at < ttl) {
-      res.status(hit.status).type("application/json").send(hit.body);
-      return;
-    }
+  const hit = ttl > 0 ? cache.get(cacheKey) : undefined;
+  if (hit && Date.now() - hit.at < ttl) {
+    res.status(200).type("application/json").send(hit.body);
+    return;
   }
 
   try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
-    const body = await response.text();
-
-    if (!response.ok) {
-      // Upstream error bodies carry Binance's own codes and messages, plus a
-      // 451/418 tells a prober exactly how our egress is placed and banned.
-      logger.warn(
-        { event: "binance_proxy_upstream_error", status: response.status, path: subPath },
-        "Binance proxy upstream returned an error",
-      );
-      res.status(502).json({ error: "Upstream market data unavailable" });
-      return;
+    // Eyni URL üçün eyni anda gələn sorğular bir upstream çağırışını bölüşür.
+    let job = inflight.get(cacheKey);
+    if (!job) {
+      job = binanceJson<unknown>(url, requestWeight(subPath, qs)).then((data) => JSON.stringify(data));
+      inflight.set(cacheKey, job);
+      job.then(
+        (body) => {
+          if (ttl > 0) {
+            cache.set(cacheKey, { at: Date.now(), body });
+            pruneCache();
+          }
+        },
+        () => undefined,
+      ).finally(() => inflight.delete(cacheKey));
     }
-
-    if (ttl > 0) {
-      cache.set(cacheKey, { at: Date.now(), status: response.status, body });
-      pruneCache();
-    }
+    const body = await job;
     // Content type is asserted, not echoed: whatever the upstream claims, this
     // route only ever serves the JSON payloads on the allowlist.
-    res.status(response.status).type("application/json").send(body);
+    res.status(200).type("application/json").send(body);
   } catch (err) {
-    logger.error({ err, event: "binance_proxy_failed", path: subPath }, "Binance proxy request failed");
-    res.status(502).json({ error: "Binance proxy unreachable" });
+    // Upstream pozulubsa (rate limit, ban, şəbəkə) — köhnə keş varsa onu ver.
+    if (hit && Date.now() - hit.at < STALE_MAX_MS) {
+      res.setHeader("X-Cache", "stale");
+      res.status(200).type("application/json").send(hit.body);
+      return;
+    }
+    if (err instanceof BinanceUnavailableError) {
+      // Brauzer də dayansın — Retry-After frontend limiterində ban kimi oxunur.
+      res.setHeader("Retry-After", String(Math.max(1, Math.ceil((err.until - Date.now()) / 1000))));
+      res.status(503).json({ error: "Upstream market data paused" });
+      return;
+    }
+    // Upstream error bodies carry Binance's own codes and messages, plus a
+    // 451/418 tells a prober exactly how our egress is placed and banned.
+    logger.warn(
+      { event: "binance_proxy_upstream_error", status: err instanceof BinanceHttpError ? err.status : undefined, path: subPath },
+      "Binance proxy upstream failed",
+    );
+    res.status(502).json({ error: "Upstream market data unavailable" });
   }
 });
 

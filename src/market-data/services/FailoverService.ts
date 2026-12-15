@@ -18,7 +18,13 @@ const BAN_MS_BY_CODE: Record<string, number> = {
   INVALID_DATA: 60_000,
 };
 
+/** Köhnə (stale) ehtiyat nüsxənin ömrü — bütün provayderlər düşəndə boş cədvəl göstərməmək üçün */
+const STALE_TTL_MS = 60 * 60_000;
+
 export class FailoverService {
+  /** Eyni açar üçün eyni anda gedən provayder sorğuları bir işi bölüşür */
+  private readonly inflight = new Map<string, Promise<unknown>>();
+
   constructor(
     private readonly providers: MarketDataProvider[],
     private readonly cache: ICacheService,
@@ -58,44 +64,72 @@ export class FailoverService {
     });
   }
 
+  /** Keş xətası (məs. Redis düşüb) sorğunu yıxmamalıdır — sadəcə keşsiz davam et */
+  private async cacheGet<T>(key: string): Promise<T | null> {
+    try {
+      return await this.cache.get<T>(key);
+    } catch (err) {
+      this.log('cache_error', { op: 'get', message: err instanceof Error ? err.message : String(err) });
+      return null;
+    }
+  }
+
+  private async cacheSet<T>(key: string, value: T, ttlMs: number): Promise<void> {
+    try {
+      await this.cache.set(key, value, ttlMs);
+    } catch (err) {
+      this.log('cache_error', { op: 'set', message: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  private singleFlight<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const running = this.inflight.get(key) as Promise<T> | undefined;
+    if (running) return running;
+    const job = work().finally(() => this.inflight.delete(key));
+    this.inflight.set(key, job);
+    return job;
+  }
+
   async fetchWithFailover(
     assetClass: AssetClass,
     fetcher: (p: MarketDataProvider) => Promise<NormalizedAsset[]>,
     cacheSuffix: string,
   ): Promise<NormalizedAsset[]> {
     const key = this.cacheKey(assetClass, cacheSuffix);
-    const cached = await this.cache.get<NormalizedAsset[]>(key);
-    if (cached?.length) {
-      this.log('cache_hit', { assetClass, key });
-      return cached;
-    }
+    const cached = await this.cacheGet<NormalizedAsset[]>(key);
+    if (cached?.length) return cached;
 
-    const chain = this.sorted(assetClass);
-    for (const provider of chain) {
-      try {
-        const data = await fetcher(provider);
-        if (data.length > 0) {
-          await this.cache.set(key, data, CACHE_TTL_MS[assetClass]);
-          this.log('provider_success', { provider: provider.name, assetClass, count: data.length });
-          return data;
+    // Keş boşalan anda gələn bütün sorğular provayderə ayrı-ayrı getməsin
+    // (thundering herd) — biri çəkir, qalanları onun nəticəsini gözləyir.
+    return this.singleFlight(key, async () => {
+      const chain = this.sorted(assetClass);
+      for (const provider of chain) {
+        try {
+          const data = await fetcher(provider);
+          if (data.length > 0) {
+            await this.cacheSet(key, data, CACHE_TTL_MS[assetClass]);
+            await this.saveStale(assetClass, cacheSuffix, data);
+            this.log('provider_success', { provider: provider.name, assetClass, count: data.length });
+            return data;
+          }
+        } catch (err) {
+          this.handleFailure(provider, err);
         }
-      } catch (err) {
-        this.handleFailure(provider, err);
       }
-    }
 
-    const stale = await this.cache.get<NormalizedAsset[]>(`${key}:stale`);
-    if (stale?.length) {
-      this.log('stale_fallback', { assetClass });
-      return stale;
-    }
+      const stale = await this.cacheGet<NormalizedAsset[]>(`${key}:stale`);
+      if (stale?.length) {
+        this.log('stale_fallback', { assetClass });
+        return stale;
+      }
 
-    return [];
+      return [];
+    });
   }
 
   async saveStale(assetClass: AssetClass, suffix: string, data: NormalizedAsset[]): Promise<void> {
     if (data.length) {
-      await this.cache.set(`${this.cacheKey(assetClass, suffix)}:stale`, data, 3600_000);
+      await this.cacheSet(`${this.cacheKey(assetClass, suffix)}:stale`, data, STALE_TTL_MS);
     }
   }
 
@@ -121,22 +155,27 @@ export class FailoverService {
 
   async getAsset(symbol: string, assetClass: AssetClass): Promise<NormalizedAsset | null> {
     const key = this.cacheKey(assetClass, `asset:${symbol.toUpperCase()}`);
-    const cached = await this.cache.get<NormalizedAsset>(key);
-    if (cached) return cached;
+    const cached = await this.cacheGet<NormalizedAsset | { missing: true }>(key);
+    if (cached) return 'missing' in cached ? null : cached;
 
-    const chain = this.sorted(assetClass);
-    for (const provider of chain) {
-      try {
-        const asset = await provider.getAsset(symbol, assetClass);
-        if (asset) {
-          await this.cache.set(key, asset, CACHE_TTL_MS[assetClass]);
-          this.log('provider_success', { provider: provider.name, assetClass, symbol });
-          return asset;
+    return this.singleFlight(key, async () => {
+      const chain = this.sorted(assetClass);
+      for (const provider of chain) {
+        try {
+          const asset = await provider.getAsset(symbol, assetClass);
+          if (asset) {
+            await this.cacheSet(key, asset, CACHE_TTL_MS[assetClass]);
+            this.log('provider_success', { provider: provider.name, assetClass, symbol });
+            return asset;
+          }
+        } catch (err) {
+          this.handleFailure(provider, err);
         }
-      } catch (err) {
-        this.handleFailure(provider, err);
       }
-    }
-    return null;
+      // Tapılmayanı da qısa müddət yadda saxla — eyni yanlış simvol hər
+      // dəfə bütün provayder zəncirini işə salmasın.
+      await this.cacheSet(key, { missing: true }, 60_000);
+      return null;
+    });
   }
 }

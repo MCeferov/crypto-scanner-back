@@ -10,7 +10,7 @@ import {
   UpstreamError,
 } from "../chat/service.js";
 import { providerStatus } from "../chat/providers.js";
-import { chatRequestSchema, normalizeLocale } from "../chat/types.js";
+import { chatRequestSchema, normalizeLocale, trimHistory } from "../chat/types.js";
 
 const router: IRouter = Router();
 
@@ -78,6 +78,10 @@ router.post("/", authMiddleware, chatLimiter, async (req: Request, res: Response
   }
 
   const { messages, context } = parsed.data;
+  if (trimHistory(messages, HISTORY_LIMIT).length === 0) {
+    res.status(400).json({ error: "A user message is required" });
+    return;
+  }
   const locale = normalizeLocale(context?.locale);
   const params = { messages, context: context ? { ...context, locale } : undefined };
 
