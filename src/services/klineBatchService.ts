@@ -85,6 +85,13 @@ interface CacheEntry {
   data: Kline[];
   /** Upstream-də daha köhnə tarixçə yoxdur (istənəndən az qaytardı) */
   exhausted: boolean;
+  /**
+   * Bu datanı verən upstream sorğusunun BAŞLADIĞI an. closeTime-ı bundan
+   * əvvəl olan şam həmin cavabda artıq yekun idi. `at`-dan fərqli olaraq
+   * sorğunun müddəti daxil deyil, ona görə "təsdiqlənmiş şam" sərhədi üçün
+   * etibarlı aşağı hədddir (bax fetchAssetKlinesWithMeta).
+   */
+  asOf: number;
 }
 
 const cache = new Map<string, CacheEntry>();
@@ -225,6 +232,15 @@ function deepEnough(entry: CacheEntry, limit: number): boolean {
  * Upstream uğursuz olsa, köhnə keş varsa o qaytarılır — boş qrafik əvəzinə.
  */
 async function ensureSeries(asset: KlineAsset, interval: string, limit: number, maxAgeMs: number): Promise<Kline[]> {
+  return (await ensureSeriesEntry(asset, interval, limit, maxAgeMs)).data;
+}
+
+interface SeriesView {
+  data: Kline[];
+  asOf: number;
+}
+
+async function ensureSeriesEntry(asset: KlineAsset, interval: string, limit: number, maxAgeMs: number): Promise<SeriesView> {
   const key = cacheKey(asset.id, interval);
   const want = Math.min(MAX_STORED_BARS, Math.max(1, limit));
 
@@ -233,7 +249,7 @@ async function ensureSeries(asset: KlineAsset, interval: string, limit: number, 
     if (entry) entry.used = Date.now();
     if (entry && deepEnough(entry, want) && Date.now() - entry.at <= maxAgeMs) {
       counters.hits++;
-      return entry.data.length > want ? entry.data.slice(-want) : entry.data;
+      return { data: entry.data.length > want ? entry.data.slice(-want) : entry.data, asOf: entry.asOf };
     }
 
     const running = inflight.get(key);
@@ -243,7 +259,7 @@ async function ensureSeries(asset: KlineAsset, interval: string, limit: number, 
       const after = cache.get(key);
       if (after && deepEnough(after, want) && Date.now() - after.at <= Math.max(maxAgeMs, 2_000)) {
         counters.hits++;
-        return after.data.length > want ? after.data.slice(-want) : after.data;
+        return { data: after.data.length > want ? after.data.slice(-want) : after.data, asOf: after.asOf };
       }
       continue;
     }
@@ -252,7 +268,7 @@ async function ensureSeries(asset: KlineAsset, interval: string, limit: number, 
     inflight.set(key, job);
     try {
       const fresh = await job;
-      return fresh.data.length > want ? fresh.data.slice(-want) : fresh.data;
+      return { data: fresh.data.length > want ? fresh.data.slice(-want) : fresh.data, asOf: fresh.asOf };
     } catch (err) {
       counters.failures++;
       if (entry && entry.data.length > 0) {
@@ -260,7 +276,7 @@ async function ensureSeries(asset: KlineAsset, interval: string, limit: number, 
         if (!(err instanceof BinanceUnavailableError)) {
           logger.warn({ err, event: "kline_stale_served", key }, "Upstream failed, serving cached series");
         }
-        return entry.data.length > want ? entry.data.slice(-want) : entry.data;
+        return { data: entry.data.length > want ? entry.data.slice(-want) : entry.data, asOf: entry.asOf };
       }
       throw err;
     } finally {
@@ -269,12 +285,13 @@ async function ensureSeries(asset: KlineAsset, interval: string, limit: number, 
   }
   // Çox nadir: hər dövrdə başqası yeniləyirdi — nə varsa onu ver
   const entry = cache.get(key);
-  if (entry) return entry.data.slice(-want);
+  if (entry) return { data: entry.data.slice(-want), asOf: entry.asOf };
   throw new Error(`Kline series unavailable: ${key}`);
 }
 
 async function refreshSeries(asset: KlineAsset, interval: string, want: number, entry: CacheEntry | undefined): Promise<CacheEntry> {
   const key = cacheKey(asset.id, interval);
+  const startedAt = Date.now();
   let next: CacheEntry;
 
   if (asset.type === "crypto") {
@@ -290,12 +307,12 @@ async function refreshSeries(asset: KlineAsset, interval: string, want: number, 
       data = full.data;
       exhausted = full.exhausted;
     }
-    next = { at: Date.now(), used: Date.now(), data, exhausted };
+    next = { at: Date.now(), used: Date.now(), data, exhausted, asOf: startedAt };
   } else {
     counters.full++;
     // Yahoo sabit "range" qaytarır — daha dərin tarixçə yoxdur.
     const data = await fetchYahooKlines(asset.type, asset.symbol, interval, MAX_STORED_BARS);
-    next = { at: Date.now(), used: Date.now(), data, exhausted: true };
+    next = { at: Date.now(), used: Date.now(), data, exhausted: true, asOf: startedAt };
   }
 
   // Boş cavab mövcud seriyanı silməsin (Yahoo bəzən boş "result" qaytarır)
@@ -434,6 +451,42 @@ export async function fetchCachedAssetKlines(
   interval: string,
 ): Promise<Kline[]> {
   return fetchAssetKline(normalizeKlineAsset(type, symbol), interval);
+}
+
+/**
+ * Backtest üçün uzun tarixçə (keşdən keçmir — bir dəfəlik iş, keşi
+ * doldurmasın). Səhifələr 1000-lik; hər səhifə binanceGate weight büdcəsindən
+ * keçir, ona görə böyük backtest də IP ban riski yaratmır. `asOf` — sorğu
+ * başlamazdan əvvəlki an (təsdiqlənmiş şam sərhədi üçün).
+ */
+export async function fetchBinanceHistory(
+  symbol: string,
+  interval: string,
+  limit: number,
+): Promise<{ data: Kline[]; asOf: number; exhausted: boolean }> {
+  const asOf = Date.now();
+  const full = await binanceFullSeries(symbol, interval, limit);
+  return { data: full.data, asOf, exhausted: full.exhausted };
+}
+
+/**
+ * Trading Engine üçün: seriya + onun upstream-dən alındığı an (`asOf`).
+ * Çağıran `closeTime < asOf` şərti ilə yalnız həmin cavabda artıq yekun olan
+ * şamları götürə bilər. Bu vacibdir, çünki upstream xətasında keş köhnə
+ * seriyanı qaytarır — onun son şamı keşə açıq halda düşmüş ola bilər və saata
+ * görə "bağlanmış" görünsə də dəyərləri yarımçıqdır.
+ */
+export async function fetchAssetKlinesWithMeta(
+  type: KlineAssetType,
+  symbol: string,
+  interval: string,
+  opts: { limit?: number; maxAgeMs?: number } = {},
+): Promise<{ data: Kline[]; asOf: number }> {
+  const asset = normalizeKlineAsset(type, symbol);
+  const limit = opts.limit ?? KLINE_LIMIT;
+  const maxAge = opts.maxAgeMs ?? ttlFor(asset.type, interval);
+  const effectiveMaxAge = asset.type === "crypto" ? maxAge : Math.max(maxAge, 60_000);
+  return ensureSeriesEntry(asset, interval, limit, effectiveMaxAge);
 }
 
 export function getKlineCacheStats() {

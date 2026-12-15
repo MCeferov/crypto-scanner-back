@@ -20,6 +20,9 @@ model User {
   updatedAt    DateTime @updatedAt @map("updated_at")
 
   verification EmailVerification?
+  engineSettings     EngineSettings?
+  backtestRuns       BacktestRun[]
+  alertSubscriptions AlertSubscription[]
 
   @@map("users")
 }
@@ -34,4 +37,145 @@ model EmailVerification {
   user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("email_verifications")
+}
+
+// ── Trading Engine ──────────────────────────────────────────────────────────
+
+/// İstifadəçinin Trading Engine parametrləri (cihazlar arası). `settings` həmişə
+/// ortaq nüvənin sanitizeSettings-indən keçmiş TAM obyektdir — oxuyanda yenidən
+/// sanitize olunur, ona görə köhnə versiyalarda saxlanmış dəyərlər də təhlükəsizdir.
+model EngineSettings {
+  userId    String   @id @map("user_id")
+  /// aggressive | balanced | conservative | custom
+  preset    String   @db.VarChar(16)
+  settings  Json
+  /// Optimistik kilid: köhnə versiya ilə PUT 409 alır (iki cihaz bir-birini ezməsin)
+  version   Int      @default(1)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("engine_settings")
+}
+
+/// Engine-in yaratdığı hər təsdiqlənmiş siqnal. Eyni parametr dəsti (settingsHash)
+/// üçün eyni şamda eyni siqnal yalnız bir dəfə yazılır — reconnect/catch-up
+/// təkrarları DB səviyyəsində (unikal açar + ON CONFLICT DO NOTHING) atılır.
+model SignalLog {
+  id           String   @id @default(cuid())
+  /// Parametrlər istifadəçinin saxlanmış profilidirsə — onun id-si
+  userId       String?  @map("user_id")
+  symbol       String   @db.VarChar(20)
+  tf           String   @db.VarChar(4)
+  /// Siqnal şamının açılış vaxtı
+  barTime      DateTime @map("bar_time")
+  /// EARLY_LONG | CONFIRMED_LONG | EARLY_SHORT | CONFIRMED_SHORT
+  kind         String   @db.VarChar(16)
+  /// long | short
+  side         String   @db.VarChar(5)
+  early        Boolean
+  score        Float
+  grade        String?  @db.VarChar(12)
+  entry        Float?
+  stopLoss     Float?   @map("stop_loss")
+  tp1          Float?
+  tp2          Float?
+  tp3          Float?
+  rr           Float?
+  strategy     String   @db.VarChar(10)
+  regime       String   @db.VarChar(24)
+  preset       String   @db.VarChar(16)
+  settingsHash String   @map("settings_hash") @db.VarChar(64)
+  engineHash   String   @map("engine_hash") @db.VarChar(64)
+  /// live: şam bağlananda; catch-up: reconnect sonrası; late: boşluqda bağlanmış ara şam
+  source       String   @db.VarChar(10)
+  meta         Json
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  deliveries AlertDelivery[]
+
+  @@unique([settingsHash, symbol, tf, barTime, kind], map: "signal_logs_dedupe_key")
+  @@index([symbol, tf, barTime(sort: Desc)])
+  @@index([settingsHash, barTime(sort: Desc)])
+  @@index([createdAt])
+  @@map("signal_logs")
+}
+
+/// Server tərəfli backtest işi (uzun tarixçə). Nəticələr işin özündə saxlanır.
+model BacktestRun {
+  id           String    @id @default(cuid())
+  userId       String    @map("user_id")
+  symbol       String    @db.VarChar(20)
+  tf           String    @db.VarChar(4)
+  /// İstənən şam sayı
+  bars         Int
+  preset       String    @db.VarChar(16)
+  settings     Json
+  settingsHash String    @map("settings_hash") @db.VarChar(64)
+  engineHash   String    @map("engine_hash") @db.VarChar(64)
+  /// queued | running | done | failed | cancelled
+  status       String    @db.VarChar(10)
+  progress     Int       @default(0)
+  error        String?   @db.VarChar(500)
+  /// Faktiki istifadə olunan data aralığı
+  fromTime     DateTime? @map("from_time")
+  toTime       DateTime? @map("to_time")
+  barsUsed     Int?      @map("bars_used")
+  inputHash    String?   @map("input_hash") @db.VarChar(64)
+  stats        Json?
+  split        Json?
+  /// Son N əməliyyat (tam siyahı çox böyük ola bilər)
+  trades       Json?
+  tradesTotal  Int?      @map("trades_total")
+  signalsTotal Int?      @map("signals_total")
+  durationMs   Int?      @map("duration_ms")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  startedAt    DateTime? @map("started_at")
+  finishedAt   DateTime? @map("finished_at")
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([status])
+  @@map("backtest_runs")
+}
+
+/// İstifadəçinin server tərəfli siqnal bildirişi abunəliyi (email).
+model AlertSubscription {
+  id          String   @id @default(cuid())
+  userId      String   @map("user_id")
+  symbol      String   @db.VarChar(20)
+  tf          String   @db.VarChar(4)
+  /// Hansı siqnallar: CONFIRMED_LONG,CONFIRMED_SHORT,... (vergüllə)
+  kinds       String   @db.VarChar(80)
+  minScore    Float    @default(0) @map("min_score")
+  /// Abunəlik yaradılanda istifadəçinin parametrlərinin anlıq kopyası
+  settings    Json
+  settingsHash String  @map("settings_hash") @db.VarChar(64)
+  preset      String   @db.VarChar(16)
+  enabled     Boolean  @default(true)
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deliveries  AlertDelivery[]
+
+  @@unique([userId, symbol, tf, settingsHash], map: "alert_subscriptions_user_key")
+  @@index([enabled])
+  @@map("alert_subscriptions")
+}
+
+/// Hər (abunəlik, siqnal) üçün ən çox BİR bildiriş — unikal açar təkrarı DB-də kəsir.
+model AlertDelivery {
+  id             String            @id @default(cuid())
+  subscriptionId String            @map("subscription_id")
+  signalId       String            @map("signal_id")
+  /// sent | failed | skipped
+  status         String            @db.VarChar(10)
+  error          String?           @db.VarChar(300)
+  createdAt      DateTime          @default(now()) @map("created_at")
+  subscription   AlertSubscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  signal         SignalLog         @relation(fields: [signalId], references: [id], onDelete: Cascade)
+
+  @@unique([subscriptionId, signalId], map: "alert_deliveries_once")
+  @@index([subscriptionId, createdAt(sort: Desc)])
+  @@map("alert_deliveries")
 }

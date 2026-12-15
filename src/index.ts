@@ -5,6 +5,8 @@ import { logger } from "./lib/logger";
 import { prisma } from "./db/prisma";
 import { shutdownMarketDataService } from "./market-data";
 import { prewarmKlineCache } from "./services/klineBatchService.js";
+import { shutdownEngineLive } from "./engine/live/liveHub.js";
+import { initEngineRuntime, shutdownEngineRuntime, startEngineRuntime } from "./engine/runtime.js";
 
 /**
  * PORT is what every hosting platform injects (Railway, Render, Fly) and what
@@ -30,9 +32,14 @@ if (!process.env.DATABASE_URL) {
   process.exit(1);
 }
 
+// Canlı hub → SignalLog → email zənciri ilk sorğudan ƏVVƏL qurulmalıdır
+initEngineRuntime(prisma);
+
 const server = app.listen(port, () => {
   logger.info({ port }, "Server listening");
   prewarmKlineCache();
+  // Trading Engine: yarımçıq backtest-lər bərpa olunur, email abunəlikləri canlı kanallara bağlanır
+  if (process.env.ENGINE_BACKGROUND !== "off") void startEngineRuntime(prisma);
 });
 
 /**
@@ -55,7 +62,16 @@ async function shutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
   logger.info({ signal }, "Shutting down");
+  // Canlı Engine SSE axınları açıq qalsa server.close heç vaxt bitməz;
+  // Binance WS bağlantısı da səliqəli bağlansın.
+  try {
+    shutdownEngineLive();
+  } catch {
+    /* never started */
+  }
+  const engineDone = shutdownEngineRuntime().catch(() => undefined);
   server.close(async () => {
+    await engineDone;
     try {
       await prisma.$disconnect();
     } catch {

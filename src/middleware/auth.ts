@@ -65,3 +65,23 @@ export async function authMiddleware(req: Request, res: Response, next: NextFunc
   req.user = payload;
   next();
 }
+
+/**
+ * Token varsa və etibarlıdırsa req.user qoyur; yoxdursa və ya etibarsızdırsa
+ * anonim davam edir (heç vaxt rədd etmir). İctimai Engine endpoint-ləri üçün:
+ * `profile=me` kimi şəxsi seçimləri route özü yoxlayır.
+ */
+export async function optionalAuth(req: Request, _res: Response, next: NextFunction): Promise<void> {
+  const header = req.headers.authorization;
+  const token = header?.startsWith("Bearer ") ? header.slice(7).trim() : "";
+  if (token) {
+    try {
+      const payload = verifyToken(token);
+      const version = await currentVersion(payload.userId);
+      if (version !== null && (payload.tv ?? 0) === version) req.user = payload;
+    } catch {
+      /* anonim */
+    }
+  }
+  next();
+}

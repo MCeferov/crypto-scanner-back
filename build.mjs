@@ -28,7 +28,11 @@ async function buildAll() {
   await rm(distDir, { recursive: true, force: true });
 
   await esbuild({
-    entryPoints: [path.resolve(artifactDir, "src/index.ts")],
+    // engineWorker: backtest/xülasə worker thread-i ayrıca fayl kimi (dist/engineWorker.mjs)
+    entryPoints: {
+      index: path.resolve(artifactDir, "src/index.ts"),
+      engineWorker: path.resolve(artifactDir, "src/engine/worker/engineWorker.ts"),
+    },
     platform: "node",
     bundle: true,
     format: "esm",

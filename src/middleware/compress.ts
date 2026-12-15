@@ -46,6 +46,11 @@ export function compressJson(req: Request, res: Response, next: NextFunction): v
 
 export interface SseWriter {
   send(payload: unknown): void;
+  /**
+   * Artıq JSON-a çevrilmiş mətni göndərir. Eyni böyük hadisə çox müştəriyə
+   * gedəndə (Engine live) JSON.stringify bir dəfə edilsin deyə.
+   */
+  sendRaw(json: string): void;
   comment(text: string): void;
   end(): void;
   readonly closed: boolean;
@@ -80,6 +85,7 @@ export function openSse(req: Request, res: Response): SseWriter {
     };
     return {
       send: (payload) => write(`data: ${JSON.stringify(payload)}\n\n`),
+      sendRaw: (json) => write(`data: ${json}\n\n`),
       comment: (text) => write(`: ${text}\n\n`),
       end: () => { if (!gz.writableEnded) gz.end(); },
       get closed() { return closed; },
@@ -92,6 +98,7 @@ export function openSse(req: Request, res: Response): SseWriter {
   };
   return {
     send: (payload) => write(`data: ${JSON.stringify(payload)}\n\n`),
+    sendRaw: (json) => write(`data: ${json}\n\n`),
     comment: (text) => write(`: ${text}\n\n`),
     end: () => { if (!res.writableEnded) res.end(); },
     get closed() { return closed; },

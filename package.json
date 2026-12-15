@@ -20,7 +20,9 @@
     "db:test": "tsx ./src/scripts/test-connection.ts",
     "create-user": "tsx ./src/scripts/create-user.ts",
     "postinstall": "prisma generate",
-    "test": "tsx --test \"src/**/*.test.ts\""
+    "test": "tsx --test \"src/**/*.test.ts\"",
+    "engine:sync": "node ./scripts/sync-engine.mjs",
+    "engine:check": "node ./scripts/sync-engine.mjs --check"
   },
   "dependencies": {
     "@prisma/client": "^6.19.0",
