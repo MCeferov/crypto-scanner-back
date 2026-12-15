@@ -182,4 +182,24 @@ router.get("/me", authMiddleware, async (req, res) => {
   }
 });
 
+/**
+ * Gated features granted to the caller (see `pnpm feature`). Scoped to the
+ * token's own user id. The UI hides gated tools when a name is missing; the
+ * list is advisory for client-side computations, not a security boundary.
+ */
+router.get("/features", authMiddleware, async (req, res) => {
+  try {
+    const rows = await prisma.userFeature.findMany({
+      where: { userId: req.user!.userId },
+      select: { feature: true },
+      orderBy: { feature: "asc" },
+    });
+    res.set("Cache-Control", "no-store");
+    res.json({ features: rows.map(r => r.feature) });
+  } catch (err) {
+    const { status, body } = toErrorResponse(err);
+    res.status(status).json(body);
+  }
+});
+
 export default router;

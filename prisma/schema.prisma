@@ -23,6 +23,7 @@ model User {
   engineSettings     EngineSettings?
   backtestRuns       BacktestRun[]
   alertSubscriptions AlertSubscription[]
+  features           UserFeature[]
 
   @@map("users")
 }
@@ -37,6 +38,20 @@ model EmailVerification {
   user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("email_verifications")
+}
+
+/// Gated features (e.g. "composite" = Siqnal Cəmi indikatoru). A row means granted.
+/// Managed by `pnpm feature grant|revoke|list` — there is no self-service path.
+model UserFeature {
+  userId    String   @map("user_id")
+  feature   String   @db.VarChar(50)
+  grantedAt DateTime @default(now()) @map("granted_at")
+  note      String?  @db.VarChar(200)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, feature])
+  @@index([feature])
+  @@map("user_features")
 }
 
 // ── Trading Engine ──────────────────────────────────────────────────────────

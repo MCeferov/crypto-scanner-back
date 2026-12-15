@@ -19,6 +19,7 @@
     "db:studio": "prisma studio",
     "db:test": "tsx ./src/scripts/test-connection.ts",
     "create-user": "tsx ./src/scripts/create-user.ts",
+    "feature": "tsx ./src/scripts/feature.ts",
     "postinstall": "prisma generate",
     "test": "tsx --test \"src/**/*.test.ts\"",
     "engine:sync": "node ./scripts/sync-engine.mjs",
